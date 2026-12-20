@@ -1254,7 +1254,7 @@ def del_holiday(call):
         pass
     show_holidays(call.message)
 
-
+bot.remove_webhook()
 def run_bot():
     import time
     from telebot import apihelper
