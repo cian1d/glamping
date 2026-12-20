@@ -21,8 +21,8 @@ album_data = {}
 edit_service_state = {}
 
 # Читаем ID админа (или ник)
-chat_ids = os.getenv('ADMIN_NICKNAME')
-chat_ids = list(map(str, chat_ids.split(',')))
+raw_admin_ids = os.getenv('ADMIN_NICKNAME') or ''
+chat_ids = [s.strip() for s in raw_admin_ids.split(',') if s.strip()]
 
 # --- НОВЫЙ БЛОК ОГРАНИЧЕНИЯ ДОСТУПА ---
 
@@ -74,6 +74,28 @@ def get_db_connection():
     conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
+
+def cleanup_old_bookings(days=14):
+    from datetime import datetime, timedelta
+
+    cutoff = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d')
+    conn = get_db_connection()
+    try:
+        cursor = conn.execute(
+            'DELETE FROM bookings WHERE date(check_out) < date(?)',
+            (cutoff,)
+        )
+        conn.commit()
+        deleted = cursor.rowcount
+        if deleted:
+            print(f"[CLEANUP] Удалено старых броней (check_out < {cutoff}): {deleted}")
+        return deleted
+    except Exception as e:
+        print(f"[CLEANUP] Ошибка очистки броней: {e}")
+        return 0
+    finally:
+        conn.close()
+
 
 
 # Команда /start
@@ -363,17 +385,28 @@ def show_houses(message):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('house_info_'))
 def show_house_details(call):
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+
     house_id = call.data.split('_')[2]
 
-    conn = get_db_connection()
-    house = conn.execute('SELECT * FROM houses WHERE id = ?', (house_id,)).fetchone()
-    conn.close()
-
-    if not house:
-        bot.answer_callback_query(call.id, "Домик не найден")
+    try:
+        conn = get_db_connection()
+        try:
+            house = conn.execute('SELECT * FROM houses WHERE id = ?', (house_id,)).fetchone()
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"[HOUSE] Ошибка БД для house_id={house_id}: {e}")
+        bot.send_message(call.message.chat.id, "❌ Ошибка при чтении домика из БД.")
         return
 
-    # Формируем текст описания
+    if not house:
+        bot.send_message(call.message.chat.id, "Домик не найден.")
+        return
+
     caption = (
         f"🏠 <b>{house['name']}</b>\n\n"
         f"🖋️ {house['short_description']}\n\n"
@@ -382,11 +415,9 @@ def show_house_details(call):
         f"💰 <b>Цена:</b> {house['price_per_night']} руб/ночь"
     )
 
-    # Создаем кнопку редактирования
     markup = types.InlineKeyboardMarkup()
     btn_edit = types.InlineKeyboardButton("📝 Редактировать", callback_data=f"edit_house_{house_id}")
     btn_back = types.InlineKeyboardButton("⬅️ К списку домиков", callback_data="back_to_houses")
-    # Метод .row() гарантирует, что кнопки будут стоять в одну линию
     markup.row(btn_edit, btn_back)
 
     house_folder = os.path.join(get_img_base(), f'houses/house{house_id}')
@@ -394,23 +425,28 @@ def show_house_details(call):
 
     try:
         if os.path.exists(house_folder):
-            images = [f for f in os.listdir(house_folder) if f.endswith(('.jpg', '.jpeg', '.png'))]
-            for i, img_name in enumerate(images[:10]):
+            images = sorted([
+                f for f in os.listdir(house_folder)
+                if f.lower().endswith(('.jpg', '.jpeg', '.png'))
+            ])
+            for img_name in images[:10]:
                 photo_path = os.path.join(house_folder, img_name)
-                with open(photo_path, 'rb') as f:
-                    media.append(types.InputMediaPhoto(f.read()))
+                if os.path.isfile(photo_path) and os.path.getsize(photo_path) > 0:
+                    with open(photo_path, 'rb') as f:
+                        media.append(types.InputMediaPhoto(f.read()))
 
         if media:
-            bot.send_media_group(call.message.chat.id, media)
-            bot.send_message(call.message.chat.id, caption, parse_mode='HTML', reply_markup=markup)
-        else:
-            bot.send_message(call.message.chat.id, caption, parse_mode='HTML', reply_markup=markup)
+            try:
+                bot.send_media_group(call.message.chat.id, media)
+            except Exception as media_err:
+                print(f"[HOUSE] Не удалось отправить альбом house_id={house_id}: {media_err}")
+                caption += "\n\n<i>(Не удалось загрузить фотоальбом)</i>"
 
+        bot.send_message(call.message.chat.id, caption, parse_mode='HTML', reply_markup=markup)
     except Exception as e:
-        print(f"Ошибка: {e}")
+        print(f"[HOUSE] Критическая ошибка house_id={house_id}: {e}")
         bot.send_message(call.message.chat.id, f"Ошибка при загрузке данных домика.\nОшибка: {e}")
 
-    bot.answer_callback_query(call.id)
 
 # Не забудь добавить этот обработчик для кнопки "Назад", если его еще нет
 @bot.callback_query_handler(func=lambda call: call.data == "back_to_houses")
@@ -746,6 +782,7 @@ ITEMS_PER_PAGE = 6
 
 
 def get_bookings_markup(page=0):
+    cleanup_old_bookings(days=14)
     conn = get_db_connection()
     total_count = conn.execute('SELECT COUNT(*) FROM bookings').fetchone()[0]
 
@@ -810,57 +847,71 @@ def callback_detail_booking(call):
 
 
 def show_detail_booking(call, booking_id):
-    conn = get_db_connection()
-    # Запрос теперь должен вытягивать и поле services
-    booking = conn.execute('''
-        SELECT b.*, h.name as house_name 
-        FROM bookings b 
-        JOIN houses h ON b.house_id = h.id 
-        WHERE b.id = ?
-    ''', (booking_id,)).fetchone()
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
 
-    if booking:
-        # --- ЛОГИКА ПРЕОБРАЗОВАНИЯ УСЛУГ ---
+    conn = get_db_connection()
+    try:
+        booking = conn.execute('''
+            SELECT b.*, COALESCE(h.name, 'Домик #' || b.house_id) as house_name
+            FROM bookings b
+            LEFT JOIN houses h ON b.house_id = h.id
+            WHERE b.id = ?
+        ''', (booking_id,)).fetchone()
+
+        if not booking:
+            bot.send_message(call.message.chat.id, f"Бронь №{booking_id} не найдена.")
+            return
+
         services_ids_str = booking['services']
         readable_services = ""
 
         if services_ids_str:
             services_data = conn.execute('SELECT id, name FROM services').fetchall()
             services_lookup = {service['id']: service['name'] for service in services_data}
-            # Разбиваем "1,2" -> [1, 2]
-            conn.close()
             try:
-                selected_ids = [int(s_id) for s_id in services_ids_str.split(',') if s_id.strip()]
-                # Ищем названия в словаре
+                selected_ids = [int(s_id) for s_id in services_ids_str.split(',') if s_id.strip().isdigit()]
                 names_list = [services_lookup[s_id] for s_id in selected_ids if s_id in services_lookup]
                 if names_list:
                     readable_services = " + " + " + ".join(names_list)
-            except ValueError:
-                # На случай, если в базе старые текстовые данные
+                elif not selected_ids:
+                    readable_services = f" + {services_ids_str}"
+            except Exception:
                 readable_services = f" + {services_ids_str}"
+    finally:
+        conn.close()
 
-        # Формируем итоговую строку названия (Дом + Услуги)
-        full_title = f"{booking['house_name']}{readable_services}"
+    full_title = f"{booking['house_name']}{readable_services}"
+    text = (
+        f"<b>📍 Детали бронирования №{booking['id']}</b>\n\n"
+        f"🏠 <b>Услуги:</b> {full_title}\n"
+        f"<b>Общая цена:</b> {booking['total_price']} руб\n"
+        f"👤 <b>Гость:</b> {booking['client_name']}\n"
+        f"📞 <b>Телефон:</b> <code>+7 {booking['client_phone']}</code>\n"
+        f"📅 <b>Заезд:</b> {fmt_date(booking['check_in'])}\n"
+        f"🚪 <b>Выезд:</b> {fmt_date(booking['check_out'])}\n"
+    )
 
-        text = (
-            f"<b>📍 Детали бронирования №{booking['id']}</b>\n\n"
-            f"🏠 <b>Услуги:</b> {full_title}\n"
-            f"<b>Общая цена:</b> {booking['total_price']} руб\n"
-            f"👤 <b>Гость:</b> {booking['client_name']}\n"
-            f"📞 <b>Телефон:</b> <code>+7 {booking['client_phone']}</code>\n"
-            f"📅 <b>Заезд:</b> {fmt_date(booking['check_in'])}\n"
-            f"🚪 <b>Выезд:</b> {fmt_date(booking['check_out'])}\n"
-        )
+    markup = types.InlineKeyboardMarkup()
+    btn_delete = types.InlineKeyboardButton("🗑 Удалить бронь", callback_data=f"delete_{booking['id']}")
+    btn_back = types.InlineKeyboardButton("⬅️ Назад к списку", callback_data="page_0")
+    markup.add(btn_delete)
+    markup.add(btn_back)
 
-        markup = types.InlineKeyboardMarkup()
-        btn_delete = types.InlineKeyboardButton("🗑 Удалить бронь", callback_data=f"delete_{booking['id']}")
-        btn_back = types.InlineKeyboardButton("⬅️ Назад к списку", callback_data="page_0")
-        markup.add(btn_delete)
-        markup.add(btn_back)
-
+    try:
         bot.edit_message_text(
             chat_id=call.message.chat.id,
             message_id=call.message.message_id,
+            text=text,
+            parse_mode='HTML',
+            reply_markup=markup
+        )
+    except Exception as e:
+        print(f"[BOOKING] edit_message_text не удался для booking_id={booking_id}: {e}")
+        bot.send_message(
+            chat_id=call.message.chat.id,
             text=text,
             parse_mode='HTML',
             reply_markup=markup
@@ -937,9 +988,9 @@ def callback_page(call):
             reply_markup=markup
         )
     except Exception as e:
-        # Если текст не изменился (например, нажали "Назад" на 1 странице),
-        # Telegram выдаст ошибку, ее можно просто проигнорировать
-        pass
+        if "message is not modified" not in str(e).lower():
+            print(f"[BOOKINGS] Ошибка пагинации (page={page}): {e}")
+
 
 @bot.callback_query_handler(func=lambda call: call.data == "add_booking_start")
 def add_booking_start(call):
@@ -1119,13 +1170,26 @@ def del_holiday(call):
 
 def run_bot():
     import time
+    from telebot import apihelper
+
+    apihelper.READ_TIMEOUT = 35
+    apihelper.CONNECT_TIMEOUT = 15
+    backoff = 5
+
     while True:
         try:
             print("--- [BOT] Запуск polling ---")
-            bot.infinity_polling(timeout=10, long_polling_timeout=5)
+            bot.infinity_polling(
+                timeout=30,
+                long_polling_timeout=25,
+                skip_pending=False
+            )
+            backoff = 5
         except Exception as e:
-            print(f"--- [BOT] Ошибка: {e} --- Перезапуск через 5 сек...")
-            time.sleep(5)
+            print(f"--- [BOT] Ошибка: {e} --- Перезапуск через {backoff} сек...")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
 
 # if __name__ == "__main__":
 #     print("Бот запущен...")
