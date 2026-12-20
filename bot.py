@@ -209,6 +209,15 @@ def show_services(message):
         reply_markup=markup
     )
 
+@bot.callback_query_handler(func=lambda call: True)
+def debug_any_callback(call):
+    print(f"[CB] from={call.from_user.id} data={call.data!r}", flush=True)
+    try:
+        bot.answer_callback_query(call.id, text="OK", show_alert=False)
+    except Exception as e:
+        print(f"[CB_ERR] {e}", flush=True)
+
+
 @bot.callback_query_handler(func=lambda call: call.data == "add_service_start")
 def add_service_start(call):
     edit_service_state[call.message.chat.id] = {'step': 'name'}
@@ -382,6 +391,84 @@ def show_houses(message):
 
     bot.send_message(message.chat.id, text, parse_mode='HTML', reply_markup=markup)
 
+#ДО СЮДА
+@bot.callback_query_handler(func=lambda call: call.data.startswith('house_info_'))
+def debug_house_details(call):
+    chat_id = call.message.chat.id
+    house_id = call.data.split('_')[2]
+
+    def log_chat(msg):
+        try:
+            bot.send_message(chat_id, f"🪵 <code>{msg}</code>", parse_mode='HTML')
+        except Exception:
+            pass
+
+    log_chat(f"1. callback получен: data={call.data}, from={call.from_user.id}")
+
+    try:
+        bot.answer_callback_query(call.id, text="Загружаю...")
+        log_chat("2. answer_callback_query OK")
+    except Exception as e:
+        log_chat(f"2. answer_callback_query ERR: {e}")
+
+    try:
+        conn = get_db_connection()
+        house = conn.execute('SELECT * FROM houses WHERE id = ?', (house_id,)).fetchone()
+        conn.close()
+        log_chat(f"3. БД OK: found={bool(house)}")
+    except Exception as e:
+        log_chat(f"3. БД ERR: {e}")
+        return
+
+    if not house:
+        log_chat("4. Домик не найден в БД")
+        return
+
+    caption = (
+        f"🏠 <b>{house['name']}</b>\n\n"
+        f"🖋️ {house['short_description']}\n\n"
+        f"📝 {house['description']}\n\n"
+        f"🎯 {house['features']}\n\n"
+        f"💰 <b>Цена:</b> {house['price_per_night']} руб/ночь"
+    )
+
+    markup = types.InlineKeyboardMarkup()
+    markup.row(
+        types.InlineKeyboardButton("📝 Редактировать", callback_data=f"edit_house_{house_id}"),
+        types.InlineKeyboardButton("⬅️ К списку домиков", callback_data="back_to_houses")
+    )
+
+    house_folder = os.path.join(get_img_base(), f'houses/house{house_id}')
+    log_chat(f"4. папка фото: {house_folder}, exists={os.path.exists(house_folder)}")
+
+    media = []
+    if os.path.exists(house_folder):
+        files = sorted(os.listdir(house_folder))
+        log_chat(f"5. файлы: {files[:10]}")
+        for img_name in files[:10]:
+            if img_name.lower().endswith(('.jpg', '.jpeg', '.png')):
+                p = os.path.join(house_folder, img_name)
+                try:
+                    size = os.path.getsize(p)
+                    with open(p, 'rb') as f:
+                        media.append(types.InputMediaPhoto(f.read()))
+                    log_chat(f"   + {img_name} ({size} bytes)")
+                except Exception as e:
+                    log_chat(f"   ! файл ERR {img_name}: {e}")
+
+    if media:
+        try:
+            bot.send_media_group(chat_id, media)
+            log_chat(f"6. send_media_group OK ({len(media)} фото)")
+        except Exception as e:
+            log_chat(f"6. send_media_group ERR: {e}")
+
+    try:
+        bot.send_message(chat_id, caption, parse_mode='HTML', reply_markup=markup)
+        log_chat("7. карточка отправлена OK")
+    except Exception as e:
+        log_chat(f"7. send_message ERR: {e}")
+#ВСЕ ЧТО ВЫШЕ ПОТОМ УДАЛИТЬ
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('house_info_'))
 def show_house_details(call):
