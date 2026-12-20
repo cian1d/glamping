@@ -209,13 +209,13 @@ def show_services(message):
         reply_markup=markup
     )
 
-@bot.callback_query_handler(func=lambda call: True)
-def debug_any_callback(call):
-    print(f"[CB] from={call.from_user.id} data={call.data!r}", flush=True)
-    try:
-        bot.answer_callback_query(call.id, text="OK", show_alert=False)
-    except Exception as e:
-        print(f"[CB_ERR] {e}", flush=True)
+# @bot.callback_query_handler(func=lambda call: True)
+# def debug_any_callback(call):
+#     print(f"[CB] from={call.from_user.id} data={call.data!r}", flush=True)
+#     try:
+#         bot.answer_callback_query(call.id, text="OK", show_alert=False)
+#     except Exception as e:
+#         print(f"[CB_ERR] {e}", flush=True)
 
 
 @bot.callback_query_handler(func=lambda call: call.data == "add_service_start")
