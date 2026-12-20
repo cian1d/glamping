@@ -209,7 +209,7 @@ def show_services(message):
         reply_markup=markup
     )
 
-# @bot.callback_query_handler(func=lambda call: True)
+# @bot.callback_query_handler(func=lambda call: True)9
 # def debug_any_callback(call):
 #     print(f"[CB] from={call.from_user.id} data={call.data!r}", flush=True)
 #     try:
